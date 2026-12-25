@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""video-cut — скачать видео по ссылке и вырезать из него нужный интервал в MP4.
+
+По умолчанию видео сжимается до 480p (H.264 CRF 28, AAC 96k).
+
+Примеры:
+    video-cut 'https://example.com/recording' 00:05:10 00:06:00
+    video-cut 'https://example.com/recording' 1:10 2:00 -o ~/Videos/clip.mp4
+    video-cut recording.mp4 00:00:10 00:00:25 --profile standard
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import unquote, urlparse, urlunparse
+
+
+class ClipError(Exception):
+    """Ошибка, которую нужно показать пользователю без traceback."""
+
+
+def eprint(*args, **kwargs) -> None:
+    print(*args, file=sys.stderr, **kwargs)
+
+
+def parse_time(raw: str) -> float:
+    """Разобрать время: SS, MM:SS, HH:MM:SS, 1h2m3s. Возвращает секунды."""
+    value = raw.strip().replace(",", ".")
+    if not value:
+        raise ClipError("Пустое значение времени.")
+
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) not in (2, 3):
+            raise ClipError(
+                f"Не удалось разобрать время {raw!r}. "
+                "Используйте SS, MM:SS, HH:MM:SS или 1h2m3s."
+            )
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            raise ClipError(
+                f"Не удалось разобрать время {raw!r}. "
+                "Используйте SS, MM:SS, HH:MM:SS или 1h2m3s."
+            ) from None
+        if any(n < 0 for n in nums):
+            raise ClipError(f"Отрицательное время: {raw!r}.")
+        if any(n >= 60 for n in nums[1:]):
+            raise ClipError(
+                f"Минуты и секунды должны быть меньше 60: {raw!r}."
+            )
+        if len(nums) == 2:
+            total = nums[0] * 60 + nums[1]
+        else:
+            total = nums[0] * 3600 + nums[1] * 60 + nums[2]
+        return total
+
+    # Формат с буквенными единицами: 1h2m3.5s, 2m, 30s, 1h30m
+    unit_re = re.compile(r"^(?:(?P<h>\d+(?:\.\d+)?)h)?(?:(?P<m>\d+(?:\.\d+)?)m)?(?:(?P<s>\d+(?:\.\d+)?)s)?$")
+    match = unit_re.match(value.lower())
+    if match and any(match.group(g) is not None for g in ("h", "m", "s")):
+        return (
+            float(match.group("h") or 0) * 3600
+            + float(match.group("m") or 0) * 60
+            + float(match.group("s") or 0)
+        )
+
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise ClipError(
+            f"Не удалось разобрать время {raw!r}. "
+            "Используйте SS, MM:SS, HH:MM:SS или 1h2m3s."
+        ) from None
+    if seconds < 0:
+        raise ClipError(f"Отрицательное время: {raw!r}.")
+    return seconds
+
+
+def format_hms(seconds: float) -> str:
+    total_ms = int(round(seconds * 1000))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    m = (total_s // 60) % 60
+    h = total_s // 3600
+    base = f"{h:02d}:{m:02d}:{s:02d}"
+    if ms:
+        base += f".{ms:03d}"
+    return base
+
+
+def format_for_filename(seconds: float) -> str:
+    total_ms = int(round(seconds * 1000))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    m = (total_s // 60) % 60
+    h = total_s // 3600
+    base = f"{h:02d}-{m:02d}-{s:02d}"
+    if ms:
+        base += f".{ms:03d}"
+    return base
+
+
+def sanitize_filename(name: str, max_len: int = 140) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    name = name[:max_len].rstrip(" .")
+    return name or "clip"
+
+
+def require_tool(name: str) -> None:
+    if shutil.which(name) is None:
+        raise ClipError(
+            f"Не найдена программа {name!r}. Установите её и повторите попытку."
+        )
+
+
+def resolve_local_source(value: str) -> Path | None:
+    """Вернуть путь, если это локальный файл, иначе None (значит, это URL)."""
+    if value.startswith("file://"):
+        parsed = urlparse(value)
+        path = Path(unquote(parsed.path)).expanduser()
+        if path.exists():
+            return path.resolve()
+        raise ClipError(f"Локальный файл не найден: {path}")
+
+    candidate = Path(value).expanduser()
+    if candidate.exists():
+        if not candidate.is_file():
+            raise ClipError(f"Это не файл: {candidate}")
+        return candidate.resolve()
+
+    if "://" in value:
+        return None
+
+    raise ClipError(f"Файл не найден, и это не похоже на ссылку: {value}")
+
+
+def url_available(url: str, timeout: float = 15.0) -> bool:
+    """Проверить, что по URL отдаётся медиафайл (HEAD, при отказе — GET Range)."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+    }
+
+    def looks_like_media(response) -> bool:
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if content_type.startswith(("video/", "audio/")):
+            return True
+        if content_type in ("application/octet-stream", "binary/octet-stream"):
+            return True
+        return False
+
+    try:
+        request = urllib.request.Request(url, method="HEAD", headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status == 200 and looks_like_media(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 405, 501):
+            return False
+    except Exception:
+        return False
+
+    # Некоторые серверы не любят HEAD — пробуем запросить один байт.
+    try:
+        range_headers = dict(headers)
+        range_headers["Range"] = "bytes=0-0"
+        request = urllib.request.Request(url, headers=range_headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status in (200, 206) and looks_like_media(response)
+    except Exception:
+        return False
+
+
+def resolve_bbb_direct(url: str) -> str | None:
+    """Для ссылки на воспроизведение BigBlueButton найти прямой MP4 (/bbb-dl/...)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    match = re.match(r"^/playback/presentation/2\.3/([^/]+)/?$", parsed.path)
+    if not match:
+        return None
+    recording_id = match.group(1)
+    direct = urlunparse(
+        (parsed.scheme, parsed.netloc, f"/bbb-dl/{recording_id}.mp4", "", "", "")
+    )
+    return direct if url_available(direct) else None
+
+
+def is_bbb_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return bool(
+        re.match(r"^/playback/presentation/2\.3/[^/]+/?$", parsed.path)
+        or re.match(r"^/bbb-dl/[^/]+\.mp4$", parsed.path)
+    )
+
+
+def source_stem(source: Path | str) -> str:
+    if isinstance(source, Path):
+        raw = source.stem
+    else:
+        parsed = urlparse(str(source))
+        raw = Path(unquote(parsed.path)).stem or parsed.netloc
+    # Убираем служебный суффикс yt-dlp " [id]" из названия для итогового файла.
+    clean = re.sub(r"\s*\[[^\]]*\]\s*$", "", raw).strip() or raw
+    return sanitize_filename(clean)
+
+
+def download_source(url: str, workdir: Path, args: argparse.Namespace) -> Path:
+    require_tool("yt-dlp")
+
+    result_file = workdir / ".ytdlp_result"
+    output_template = str(workdir / "%(title).150B [%(id)s].%(ext)s")
+
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--newline",
+        # Сначала пытаемся получить MP4-дорожки, иначе берём лучшее, что есть.
+        "-f",
+        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        "--merge-output-format",
+        "mp4/mkv",
+        "-o",
+        output_template,
+        "--print-to-file",
+        "after_move:filepath",
+        str(result_file),
+    ]
+    if args.cookies:
+        cmd += ["--cookies", args.cookies]
+    if args.cookies_from_browser:
+        cmd += ["--cookies-from-browser", args.cookies_from_browser]
+    for extra in args.yt_dlp_arg:
+        cmd.append(extra)
+    cmd += ["--", url]
+
+    print("Скачивание записи по ссылке...", flush=True)
+    try:
+        proc = subprocess.run(cmd)
+    except KeyboardInterrupt:
+        eprint("\nСкачивание прервано.")
+        raise SystemExit(130)
+    if proc.returncode != 0:
+        raise ClipError(
+            "Не удалось скачать запись (yt-dlp завершился с ошибкой). "
+            "Проверьте ссылку; если ресурс требует входа, попробуйте "
+            "--cookies-from-browser firefox (или chrome и т.п.) "
+            "либо --cookies path/to/cookies.txt."
+        )
+
+    # Основной способ: путь, который yt-dlp записал после скачивания/склейки.
+    if result_file.exists():
+        lines = [
+            line.strip()
+            for line in result_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        for line in reversed(lines):
+            path = Path(line).expanduser()
+            if not path.is_absolute():
+                path = workdir / path
+            if path.is_file():
+                return path.resolve()
+
+    # Запасной вариант: самый большой готовый файл во временной папке.
+    candidates = [
+        p
+        for p in workdir.iterdir()
+        if p.is_file()
+        and not p.name.startswith(".")
+        and not p.name.endswith((".part", ".ytdl", ".temp"))
+        and p.stat().st_size > 0
+    ]
+    if not candidates:
+        raise ClipError("yt-dlp не сообщил путь к скачанному файлу.")
+    return max(candidates, key=lambda p: p.stat().st_size).resolve()
+
+
+def probe_media(path: Path | str) -> tuple[float | None, bool, bool, int]:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or "неизвестная ошибка"
+        raise ClipError(f"ffprobe не смог прочитать файл: {detail}")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise ClipError("ffprobe вернул некорректный ответ.") from None
+
+    streams = data.get("streams") or []
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    has_video = video_stream is not None
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    video_height = 0
+    if video_stream is not None:
+        try:
+            video_height = int(video_stream.get("height") or 0)
+        except (TypeError, ValueError):
+            video_height = 0
+
+    duration: float | None = None
+    raw_format_duration = (data.get("format") or {}).get("duration")
+    try:
+        if raw_format_duration is not None:
+            value = float(raw_format_duration)
+            if value > 0:
+                duration = value
+    except (TypeError, ValueError):
+        pass
+
+    if duration is None:
+        stream_durations: list[float] = []
+        for stream in streams:
+            try:
+                value = float(stream.get("duration"))
+                if value > 0:
+                    stream_durations.append(value)
+            except (TypeError, ValueError):
+                pass
+        if stream_durations:
+            duration = max(stream_durations)
+
+    return duration, has_video, has_audio, video_height
+
+
+def build_default_output(
+    source: Path | str, out_dir: Path, start: float, end: float
+) -> Path:
+    stem = source_stem(source)
+    base = f"{stem}_{format_for_filename(start)}-{format_for_filename(end)}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    candidate = out_dir / f"{base}.mp4"
+    counter = 2
+    while candidate.exists():
+        candidate = out_dir / f"{base}_{counter}.mp4"
+        counter += 1
+    return candidate
+
+
+def trim_media(
+    source: Path | str,
+    output: Path,
+    start: float,
+    duration: float,
+    source_height: int,
+    args: argparse.Namespace,
+) -> None:
+    if args.fast:
+        print(
+            "Обрезка без перекодирования (--fast): старт привязан к ключевому "
+            "кадру, длительность может отличаться на доли секунды.",
+            flush=True,
+        )
+        # Не добавляем -avoid_negative_ts make_zero: ffmpeg сам сохраняет
+        # пре-ролл до ключевого кадра и прописывает edit list в MP4, благодаря
+        # чему воспроизведение начинается с заданной секунды.
+        codec_args = ["-c", "copy"]
+    else:
+        details = [f"H.264 CRF {args.crf}", f"preset {args.preset}"]
+        scale_args: list[str] = []
+        if args.max_height and source_height > args.max_height:
+            details.append(f"до {args.max_height}p")
+            scale_args = [
+                "-vf",
+                f"scale=-2:{args.max_height}:flags=bicubic",
+            ]
+        details.append(f"звук {args.audio_bitrate}")
+        print("Точная обрезка (" + ", ".join(details) + ")...", flush=True)
+        codec_args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            args.preset,
+            "-crf",
+            str(args.crf),
+            "-pix_fmt",
+            "yuv420p",
+            *scale_args,
+            "-c:a",
+            "aac",
+            "-b:a",
+            args.audio_bitrate,
+        ]
+
+    remote_source = isinstance(source, str) and source.startswith(
+        ("http://", "https://")
+    )
+    input_args: list[str] = []
+    if remote_source:
+        # Переподключение при кратковременных обрывах сети во время чтения потока.
+        input_args += [
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ]
+
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-stats",
+        *input_args,
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(source),
+        "-t",
+        f"{duration:.3f}",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        *codec_args,
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-y",
+        str(output),
+    ]
+
+    existed_before = output.exists()
+
+    def remove_partial() -> None:
+        if not existed_before and output.exists():
+            try:
+                output.unlink()
+            except OSError:
+                pass
+
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        remove_partial()
+        if proc.returncode < 0:
+            raise ClipError("ffmpeg был прерван.")
+        raise ClipError("ffmpeg не смог обрезать видео (см. сообщения выше).")
+
+    if not output.exists() or output.stat().st_size == 0:
+        remove_partial()
+        raise ClipError("ffmpeg завершился, но итоговый файл не создан.")
+
+
+def human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if value < 1024 or unit == "ТБ":
+            if unit == "Б":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} Б"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="video-cut",
+        description=(
+            "Скачать запись по ссылке (или взять локальный файл) и вырезать "
+            "из неё интервал [START, END) в MP4."
+        ),
+        epilog=(
+            "Форматы времени: SS, MM:SS, HH:MM:SS или 1h2m3s.\n"
+            "Примеры:\n"
+            "  video-cut 'https://example.com/record' 00:05:10 00:06:00\n"
+            "  video-cut 'https://example.com/record' 00:05:10 00:06:00 ~/Videos/clip.mp4\n"
+            "  video-cut 'https://example.com/record' 00:05:10 00:06:00 -o ~/Videos/clip.mp4"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("url", help="ссылка на запись или путь к локальному файлу")
+    parser.add_argument("start", help="начало фрагмента (SS, MM:SS, HH:MM:SS, 1h2m3s)")
+    parser.add_argument("end", help="конец фрагмента (исключительно), тот же формат")
+    parser.add_argument(
+        "output_pos",
+        nargs="?",
+        metavar="OUTPUT",
+        help="путь к итоговому MP4 (альтернатива -o)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        dest="output_flag",
+        help="путь к итоговому MP4 (по умолчанию: <название>_<start>-<end>.mp4)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=".",
+        help="папка для итогового файла, если не задан OUTPUT/-o (по умолчанию: текущая)",
+    )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help=(
+            "для прямой http(s)-ссылки на медиафайл читать нужный фрагмент "
+            "через ffmpeg без полной загрузки (нужен Range на сервере)"
+        ),
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="быстрая обрезка без перекодирования (по ключевым кадрам, менее точно)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("auto", "compact", "standard"),
+        default="compact",
+        help=(
+            "профиль сжатия: compact (по умолчанию) — до 480p, CRF 28, preset veryfast, "
+            "звук 96k; standard — исходное разрешение, CRF 20, preset medium, звук 192k; "
+            "auto — compact для записей BigBlueButton, иначе standard"
+        ),
+    )
+    parser.add_argument(
+        "--max-height",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "ограничить высоту видео N пикселями с сохранением пропорций "
+            "(compact: 480, standard: 0 — без масштабирования; 0 отключает)"
+        ),
+    )
+    parser.add_argument(
+        "--crf",
+        type=int,
+        default=None,
+        help=(
+            "качество H.264 при точной обрезке, меньше = лучше "
+            "(standard: 20, compact: 28)"
+        ),
+    )
+    parser.add_argument(
+        "--preset",
+        default=None,
+        help=(
+            "скорость/сжатие x264: ultrafast ... medium ... veryslow "
+            "(standard: medium, compact: veryfast)"
+        ),
+    )
+    parser.add_argument(
+        "--audio-bitrate",
+        default=None,
+        help="битрейт AAC при точной обрезке (standard: 192k, compact: 96k)",
+    )
+    parser.add_argument(
+        "--cookies",
+        help="файл cookies.txt для yt-dlp (для ресурсов, требующих вход)",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER",
+        help="взять cookies из браузера: firefox, chrome, chromium, brave, edge ...",
+    )
+    parser.add_argument(
+        "--yt-dlp-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="дополнительный аргумент для yt-dlp (можно указывать несколько раз)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="перезаписать файл -o, если он уже существует",
+    )
+    parser.add_argument("--version", action="version", version="video-cut 1.3")
+    return parser
+
+
+COMPACT_DEFAULTS = {
+    "crf": 28,
+    "preset": "veryfast",
+    "audio_bitrate": "96k",
+    "max_height": 480,
+}
+STANDARD_DEFAULTS = {
+    "crf": 20,
+    "preset": "medium",
+    "audio_bitrate": "192k",
+    "max_height": 0,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        start = parse_time(args.start)
+        end = parse_time(args.end)
+        if end <= start:
+            raise ClipError(
+                f"Конец интервала ({args.end}) должен быть больше начала ({args.start})."
+            )
+
+        # Профиль сжатия: по умолчанию компактный (до 480p) для всех источников,
+        # явно заданные параметры имеют приоритет над профилем.
+        effective_profile = args.profile
+        if effective_profile == "auto":
+            effective_profile = "compact" if is_bbb_url(args.url) else "standard"
+        profile_defaults = (
+            COMPACT_DEFAULTS if effective_profile == "compact" else STANDARD_DEFAULTS
+        )
+        if args.crf is None:
+            args.crf = profile_defaults["crf"]
+        if args.preset is None:
+            args.preset = profile_defaults["preset"]
+        if args.audio_bitrate is None:
+            args.audio_bitrate = profile_defaults["audio_bitrate"]
+        if args.max_height is None:
+            args.max_height = profile_defaults["max_height"]
+
+        if args.crf < 0 or args.crf > 51:
+            raise ClipError("--crf должен быть в диапазоне 0..51.")
+        if args.max_height < 0 or (
+            args.max_height != 0
+            and (args.max_height < 144 or args.max_height % 2 != 0)
+        ):
+            raise ClipError(
+                "--max-height должен быть 0 (без масштабирования) или чётным "
+                "числом не меньше 144."
+            )
+        if args.fast and args.max_height:
+            raise ClipError(
+                "--fast нельзя сочетать с уменьшением разрешения (--profile compact "
+                "или --max-height > 0): без перекодирования масштабирование "
+                "невозможно. Используйте --profile standard --fast либо уберите --fast."
+            )
+        if args.preset not in {
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
+            "veryslow",
+            "placebo",
+        }:
+            raise ClipError(f"Неизвестный preset x264: {args.preset}.")
+
+        require_tool("ffmpeg")
+        require_tool("ffprobe")
+
+        if effective_profile == "compact":
+            parts = []
+            if args.max_height:
+                parts.append(f"высота до {args.max_height}p")
+            parts += [
+                f"H.264 CRF {args.crf}",
+                f"preset {args.preset}",
+                f"звук {args.audio_bitrate}",
+            ]
+            print("Профиль: компактный (" + ", ".join(parts) + ").", flush=True)
+
+        if args.output_flag and args.output_pos:
+            raise ClipError(
+                "Путь к итоговому файлу указан дважды. Используйте либо -o FILE, "
+                "либо последний аргумент OUTPUT, но не оба одновременно."
+            )
+
+        local_source = resolve_local_source(args.url)
+        tmpdir: Path | None = None
+        source: Path | str
+
+        try:
+            if local_source is not None:
+                source = local_source
+                print(f"Исходный файл: {source}", flush=True)
+            elif (bbb_direct := resolve_bbb_direct(args.url)) is not None:
+                source = bbb_direct
+                print(
+                    "BigBlueButton: найдена прямая MP4-ссылка, читаю только нужный "
+                    "фрагмент по HTTP (без скачивания всей записи).",
+                    flush=True,
+                )
+            elif args.stream:
+                if urlparse(args.url).scheme not in ("http", "https"):
+                    raise ClipError("--stream работает только с http(s)-ссылками.")
+                source = args.url
+                print(
+                    "Потоковое чтение по URL через ffmpeg (без полной загрузки)...",
+                    flush=True,
+                )
+            else:
+                tmpdir = Path(tempfile.mkdtemp(prefix="video-cut-"))
+                source = download_source(args.url, tmpdir, args)
+                print(f"Скачано: {source.name}", flush=True)
+
+            duration_total, has_video, has_audio, source_height = probe_media(source)
+            if not has_video:
+                raise ClipError("В источнике нет видеодорожки.")
+            print(
+                f"Длительность источника: {format_hms(duration_total) if duration_total else 'неизвестна'}"
+                + ("" if has_audio else " (без звука)"),
+                flush=True,
+            )
+
+            if duration_total is not None:
+                if start >= duration_total:
+                    raise ClipError(
+                        f"Начало {args.start} за пределами записи "
+                        f"(длительность {format_hms(duration_total)})."
+                    )
+                if end > duration_total:
+                    if end - duration_total > 0.05:
+                        eprint(
+                            f"Внимание: конец {args.end} больше длительности записи; "
+                            f"обрезка до {format_hms(duration_total)}."
+                        )
+                    end = duration_total
+
+            clip_duration = end - start
+            if clip_duration < 0.05:
+                raise ClipError("Получился слишком короткий фрагмент (меньше 0.05 с).")
+
+            output_arg = args.output_flag or args.output_pos
+            if output_arg:
+                output = Path(output_arg).expanduser()
+                if output.suffix == "":
+                    output = output.with_suffix(".mp4")
+                output = output.resolve()
+                if local_source is not None and output == local_source:
+                    raise ClipError(
+                        "Итоговый файл совпадает с исходным — это перезапишет источник."
+                    )
+                if output.exists() and not args.force:
+                    raise ClipError(
+                        f"Файл уже существует: {output}. "
+                        "Укажите другое имя или добавьте --force."
+                    )
+                output.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                output = build_default_output(
+                    source, Path(args.out_dir).expanduser().resolve(), start, end
+                )
+
+            print(
+                f"Вырезаю интервал {format_hms(start)} – {format_hms(end)} "
+                f"({clip_duration:.2f} с) → {output}",
+                flush=True,
+            )
+            trim_media(source, output, start, clip_duration, source_height, args)
+
+            result_duration, _, _, _ = probe_media(output)
+            size = human_size(output.stat().st_size)
+            dur_text = (
+                f", {format_hms(result_duration)}" if result_duration is not None else ""
+            )
+            print(f"Готово: {output} ({size}{dur_text})")
+            return 0
+        finally:
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    except ClipError as exc:
+        eprint(f"Ошибка: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        eprint("\nПрервано пользователем.")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
