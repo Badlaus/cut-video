@@ -97,7 +97,7 @@ Python, .NET и `ffmpeg` отдельно устанавливать **не ну
 
 ### Установка
 
-1. Скачайте архив: [**video-cut-windows-x64.zip**](https://github.com/Badlaus/cut-video/releases/download/v1.4/video-cut-windows-x64.zip) (~103 МБ). Все релизы — на странице [Releases](https://github.com/Badlaus/cut-video/releases).
+1. Скачайте архив: [**video-cut-windows-x64.zip**](https://github.com/Badlaus/cut-video/releases/download/v1.4/video-cut-windows-x64.zip) (~106 МБ). Все релизы — на странице [Releases](https://github.com/Badlaus/cut-video/releases).
 2. Распакуйте архив **целиком** в отдельную папку, например `C:\video-cut`. Все файлы должны лежать рядом:
 
    | Файл | Назначение |
