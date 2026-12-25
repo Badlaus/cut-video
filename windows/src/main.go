@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,10 +18,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-const version = "1.3"
+const version = "1.4"
 
 type clipError struct {
 	msg string
@@ -30,6 +32,37 @@ func (e *clipError) Error() string { return e.msg }
 
 func clipErrorf(format string, args ...any) error {
 	return &clipError{msg: fmt.Sprintf(format, args...)}
+}
+
+// reporter принимает сообщения и прогресс от ядра программы.
+// CLI выводит всё в stdout/stderr, GUI обновляет окно.
+type reporter interface {
+	Info(format string, args ...any)
+	Warn(format string, args ...any)
+	Stage(text string)
+	Progress(percent int) // 0..100, -1 — этап без известного процента
+	CommandLine(stage, line string)
+	DirectOutput() bool // true: дочерние процессы пишут прямо в консоль
+}
+
+type cliReporter struct{}
+
+func (cliReporter) Info(format string, args ...any) {
+	fmt.Fprintln(os.Stdout, fmt.Sprintf(format, args...))
+}
+func (cliReporter) Warn(format string, args ...any) {
+	fmt.Fprintln(os.Stderr, fmt.Sprintf(format, args...))
+}
+func (cliReporter) Stage(string)               {}
+func (cliReporter) Progress(int)               {}
+func (cliReporter) CommandLine(string, string) {}
+func (cliReporter) DirectOutput() bool         { return true }
+
+type runResult struct {
+	Output      string
+	Size        int64
+	Duration    float64
+	HasDuration bool
 }
 
 var baseDir = func() string {
@@ -399,11 +432,132 @@ func findTool(name string) (string, error) {
 	return "", clipErrorf("Не найдена программа %s. Убедитесь, что ffmpeg, ffprobe и yt-dlp лежат рядом с video-cut.", hint)
 }
 
-func runCmd(path string, args []string) error {
-	cmd := exec.Command(path, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+// lineWriter режет вывод дочернего процесса на строки по \r и \n.
+type lineWriter struct {
+	buf []byte
+	fn  func(string)
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b == '\r' || b == '\n' {
+			if len(w.buf) > 0 {
+				w.fn(string(w.buf))
+				w.buf = w.buf[:0]
+			}
+			continue
+		}
+		if len(w.buf) < 8192 {
+			w.buf = append(w.buf, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *lineWriter) Flush() {
+	if len(w.buf) > 0 {
+		w.fn(string(w.buf))
+		w.buf = w.buf[:0]
+	}
+}
+
+var (
+	ffmpegTimeRe   = regexp.MustCompile(`(?:^|\s)time=(\d+):(\d+):(\d+(?:\.\d+)?)`)
+	ytdlpPercentRe = regexp.MustCompile(`\[download\]\s+(\d+(?:\.\d+)?)%`)
+)
+
+func ffmpegProgress(line string, duration float64) (int, bool) {
+	m := ffmpegTimeRe.FindStringSubmatch(line)
+	if m == nil {
+		return 0, false
+	}
+	if duration <= 0 {
+		return -1, true
+	}
+	h, _ := strconv.Atoi(m[1])
+	mi, _ := strconv.Atoi(m[2])
+	s, _ := strconv.ParseFloat(m[3], 64)
+	pct := int(math.Round((float64(h*3600+mi*60) + s) / duration * 100))
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
+}
+
+func ytdlpProgress(line string) (int, bool) {
+	m := ytdlpPercentRe.FindStringSubmatch(line)
+	if m == nil {
+		return 0, false
+	}
+	v, _ := strconv.ParseFloat(m[1], 64)
+	pct := int(math.Round(v))
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
+}
+
+func runCmd(ctx context.Context, path string, args []string, stage string, rep reporter, progress func(string) (int, bool)) error {
+	cmd := exec.CommandContext(ctx, path, args...)
+	if rep.DirectOutput() {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	handle := func(raw string) {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			return
+		}
+		if progress != nil {
+			if pct, ok := progress(line); ok {
+				rep.Progress(pct)
+				return
+			}
+		}
+		rep.CommandLine(stage, line)
+	}
+
+	var wg sync.WaitGroup
+	read := func(r io.Reader) {
+		defer wg.Done()
+		lw := &lineWriter{fn: handle}
+		_, _ = io.Copy(lw, r)
+		lw.Flush()
+	}
+	wg.Add(2)
+	go read(stdout)
+	go read(stderr)
+
+	err = cmd.Wait()
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // ---------- скачивание, анализ, обрезка ----------
@@ -431,7 +585,7 @@ type runOptions struct {
 	ytDlpArgs          []string
 }
 
-func downloadSource(rawURL, workdir, ytdlp, ffmpeg string, ro *runOptions) (string, error) {
+func downloadSource(ctx context.Context, rawURL, workdir, ytdlp, ffmpeg string, ro *runOptions, rep reporter) (string, error) {
 	resultFile := filepath.Join(workdir, "ytdlp_result.txt")
 	outTmpl := filepath.Join(workdir, "%(title).150B [%(id)s].%(ext)s")
 	args := []string{
@@ -452,8 +606,13 @@ func downloadSource(rawURL, workdir, ytdlp, ffmpeg string, ro *runOptions) (stri
 	args = append(args, ro.ytDlpArgs...)
 	args = append(args, "--", rawURL)
 
-	fmt.Println("Скачивание записи по ссылке...")
-	if err := runCmd(ytdlp, args); err != nil {
+	rep.Stage("Скачивание записи по ссылке...")
+	rep.Progress(-1)
+	rep.Info("Скачивание записи по ссылке...")
+	if err := runCmd(ctx, ytdlp, args, "download", rep, ytdlpProgress); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", clipErrorf("Не удалось скачать запись (yt-dlp завершился с ошибкой). Проверьте ссылку; если ресурс требует входа, попробуйте --cookies-from-browser firefox (или chrome и т.п.) либо --cookies path/to/cookies.txt.")
 	}
 
@@ -583,10 +742,11 @@ type encodeConfig struct {
 	maxHeight    int
 }
 
-func trimMedia(ffmpeg, source string, isRemote bool, output string, start, duration float64, sourceHeight int, cfg encodeConfig) error {
+func trimMedia(ctx context.Context, ffmpeg, source string, isRemote bool, output string, start, duration float64, sourceHeight int, cfg encodeConfig, rep reporter) error {
 	var codecArgs []string
 	if cfg.fast {
-		fmt.Println("Обрезка без перекодирования (--fast): старт привязан к ключевому кадру, длительность может отличаться на доли секунды.")
+		rep.Stage("Быстрая обрезка без перекодирования...")
+		rep.Info("Обрезка без перекодирования (--fast): старт привязан к ключевому кадру, длительность может отличаться на доли секунды.")
 		codecArgs = []string{"-c", "copy"}
 	} else {
 		details := []string{fmt.Sprintf("H.264 CRF %d", cfg.crf), "preset " + cfg.preset}
@@ -596,7 +756,8 @@ func trimMedia(ffmpeg, source string, isRemote bool, output string, start, durat
 			scaleArgs = []string{"-vf", fmt.Sprintf("scale=-2:%d:flags=bicubic", cfg.maxHeight)}
 		}
 		details = append(details, "звук "+cfg.audioBitrate)
-		fmt.Printf("Точная обрезка (%s)...\n", strings.Join(details, ", "))
+		rep.Stage("Обрезка и сжатие видео...")
+		rep.Info("Точная обрезка (%s)...", strings.Join(details, ", "))
 		codecArgs = []string{
 			"-c:v", "libx264",
 			"-preset", cfg.preset,
@@ -606,6 +767,7 @@ func trimMedia(ffmpeg, source string, isRemote bool, output string, start, durat
 		codecArgs = append(codecArgs, scaleArgs...)
 		codecArgs = append(codecArgs, "-c:a", "aac", "-b:a", cfg.audioBitrate)
 	}
+	rep.Progress(-1)
 
 	args := []string{"-hide_banner", "-loglevel", "warning", "-stats"}
 	if isRemote {
@@ -624,9 +786,15 @@ func trimMedia(ffmpeg, source string, isRemote bool, output string, start, durat
 	_, statErr := os.Stat(output)
 	existedBefore := statErr == nil
 
-	if err := runCmd(ffmpeg, args); err != nil {
+	progressFn := func(line string) (int, bool) {
+		return ffmpegProgress(line, duration)
+	}
+	if err := runCmd(ctx, ffmpeg, args, "encode", rep, progressFn); err != nil {
 		if !existedBefore {
 			os.Remove(output)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return clipErrorf("ffmpeg не смог обрезать видео (см. сообщения выше).")
 	}
@@ -659,17 +827,17 @@ func buildDefaultOutput(stemSource string, stemIsLocal bool, outDir string, star
 	}
 }
 
-func runPipeline(ro *runOptions) error {
+func runPipeline(ctx context.Context, ro *runOptions, rep reporter) (*runResult, error) {
 	start, err := parseTime(ro.startRaw)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	end, err := parseTime(ro.endRaw)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if end <= start {
-		return clipErrorf("Конец интервала (%s) должен быть больше начала (%s).", ro.endRaw, ro.startRaw)
+		return nil, clipErrorf("Конец интервала (%s) должен быть больше начала (%s).", ro.endRaw, ro.startRaw)
 	}
 
 	effectiveProfile := ro.profile
@@ -702,25 +870,25 @@ func runPipeline(ro *runOptions) error {
 	}
 
 	if crf < 0 || crf > 51 {
-		return clipErrorf("--crf должен быть в диапазоне 0..51.")
+		return nil, clipErrorf("--crf должен быть в диапазоне 0..51.")
 	}
 	if maxHeight < 0 || (maxHeight != 0 && (maxHeight < 144 || maxHeight%2 != 0)) {
-		return clipErrorf("--max-height должен быть 0 (без масштабирования) или чётным числом не меньше 144.")
+		return nil, clipErrorf("--max-height должен быть 0 (без масштабирования) или чётным числом не меньше 144.")
 	}
 	if ro.fast && maxHeight > 0 {
-		return clipErrorf("--fast нельзя сочетать с уменьшением разрешения (--profile compact или --max-height > 0): без перекодирования масштабирование невозможно. Используйте --profile standard --fast либо уберите --fast.")
+		return nil, clipErrorf("--fast нельзя сочетать с уменьшением разрешения (--profile compact или --max-height > 0): без перекодирования масштабирование невозможно. Используйте --profile standard --fast либо уберите --fast.")
 	}
 	if !validPresets[preset] {
-		return clipErrorf("Неизвестный preset x264: %s.", preset)
+		return nil, clipErrorf("Неизвестный preset x264: %s.", preset)
 	}
 
 	ffmpegPath, err := findTool("ffmpeg")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ffprobePath, err := findTool("ffprobe")
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if effectiveProfile == "compact" {
@@ -729,12 +897,12 @@ func runPipeline(ro *runOptions) error {
 			parts = append(parts, fmt.Sprintf("высота до %dp", maxHeight))
 		}
 		parts = append(parts, fmt.Sprintf("H.264 CRF %d", crf), "preset "+preset, "звук "+audioBitrate)
-		fmt.Printf("Профиль: компактный (%s).\n", strings.Join(parts, ", "))
+		rep.Info("Профиль: компактный (%s).", strings.Join(parts, ", "))
 	}
 
 	localPath, isLocal, err := resolveLocalSource(ro.sourceRaw)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var source string
@@ -758,31 +926,31 @@ func runPipeline(ro *runOptions) error {
 		source = localPath
 		stemSource = localPath
 		stemIsLocal = true
-		fmt.Printf("Исходный файл: %s\n", source)
+		rep.Info("Исходный файл: %s", source)
 	} else if bbbDirect != "" && bbbRangeOK {
 		source = bbbDirect
 		isRemote = true
 		stemSource = bbbDirect
 		stemIsLocal = false
-		fmt.Println("BigBlueButton: найдена прямая MP4-ссылка, читаю только нужный фрагмент по HTTP (без скачивания всей записи).")
+		rep.Info("BigBlueButton: найдена прямая MP4-ссылка, читаю только нужный фрагмент по HTTP (без скачивания всей записи).")
 	} else if ro.stream {
 		u, uerr := url.Parse(ro.sourceRaw)
 		if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return clipErrorf("--stream работает только с http(s)-ссылками.")
+			return nil, clipErrorf("--stream работает только с http(s)-ссылками.")
 		}
 		source = ro.sourceRaw
 		isRemote = true
 		stemSource = source
 		stemIsLocal = false
-		fmt.Println("Потоковое чтение по URL через ffmpeg (без полной загрузки)...")
+		rep.Info("Потоковое чтение по URL через ffmpeg (без полной загрузки)...")
 	} else {
 		ytdlpPath, terr := findTool("yt-dlp")
 		if terr != nil {
-			return terr
+			return nil, terr
 		}
 		tmpDir, err = os.MkdirTemp("", "video-cut-*")
 		if err != nil {
-			return clipErrorf("Не удалось создать временную папку: %v", err)
+			return nil, clipErrorf("Не удалось создать временную папку: %v", err)
 		}
 		downloadURL := ro.sourceRaw
 		if bbbDirect != "" {
@@ -791,26 +959,28 @@ func runPipeline(ro *runOptions) error {
 			downloadURL = bbbDirect
 			stemSource = bbbDirect
 			stemIsLocal = false
-			fmt.Println("BigBlueButton: найдена прямая MP4-ссылка; сервер не поддерживает Range, скачиваю файл целиком через yt-dlp...")
+			rep.Info("BigBlueButton: найдена прямая MP4-ссылка; сервер не поддерживает Range, скачиваю файл целиком через yt-dlp...")
 		}
-		downloaded, derr := downloadSource(downloadURL, tmpDir, ytdlpPath, ffmpegPath, ro)
+		downloaded, derr := downloadSource(ctx, downloadURL, tmpDir, ytdlpPath, ffmpegPath, ro, rep)
 		if derr != nil {
-			return derr
+			return nil, derr
 		}
 		source = downloaded
 		if bbbDirect == "" {
 			stemSource = downloaded
 			stemIsLocal = true
 		}
-		fmt.Printf("Скачано: %s\n", filepath.Base(downloaded))
+		rep.Info("Скачано: %s", filepath.Base(downloaded))
 	}
 
+	rep.Stage("Анализ видео...")
+	rep.Progress(-1)
 	info, err := probeMedia(ffprobePath, source)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.hasVideo {
-		return clipErrorf("В источнике нет видеодорожки.")
+		return nil, clipErrorf("В источнике нет видеодорожки.")
 	}
 	durText := "неизвестна"
 	if info.hasDuration {
@@ -819,22 +989,22 @@ func runPipeline(ro *runOptions) error {
 	if !info.hasAudio {
 		durText += " (без звука)"
 	}
-	fmt.Printf("Длительность источника: %s\n", durText)
+	rep.Info("Длительность источника: %s", durText)
 
 	if info.hasDuration {
 		if start >= info.duration {
-			return clipErrorf("Начало %s за пределами записи (длительность %s).", ro.startRaw, formatHMS(info.duration))
+			return nil, clipErrorf("Начало %s за пределами записи (длительность %s).", ro.startRaw, formatHMS(info.duration))
 		}
 		if end > info.duration {
 			if end-info.duration > 0.05 {
-				fmt.Fprintf(os.Stderr, "Внимание: конец %s больше длительности записи; обрезка до %s.\n", formatHMS(end), formatHMS(info.duration))
+				rep.Warn("Внимание: конец %s больше длительности записи; обрезка до %s.", formatHMS(end), formatHMS(info.duration))
 			}
 			end = info.duration
 		}
 	}
 	clipDuration := end - start
 	if clipDuration < 0.05 {
-		return clipErrorf("Получился слишком короткий фрагмент (меньше 0.05 с).")
+		return nil, clipErrorf("Получился слишком короткий фрагмент (меньше 0.05 с).")
 	}
 
 	var output string
@@ -849,13 +1019,13 @@ func runPipeline(ro *runOptions) error {
 		}
 		output = abs
 		if isLocal && samePath(output, localPath) {
-			return clipErrorf("Итоговый файл совпадает с исходным — это перезапишет источник.")
+			return nil, clipErrorf("Итоговый файл совпадает с исходным — это перезапишет источник.")
 		}
 		if _, serr := os.Stat(output); serr == nil && !ro.force {
-			return clipErrorf("Файл уже существует: %s. Укажите другое имя или добавьте --force.", output)
+			return nil, clipErrorf("Файл уже существует: %s. Укажите другое имя или добавьте --force.", output)
 		}
 		if merr := os.MkdirAll(filepath.Dir(output), 0o755); merr != nil {
-			return clipErrorf("Не удалось создать папку %s: %v", filepath.Dir(output), merr)
+			return nil, clipErrorf("Не удалось создать папку %s: %v", filepath.Dir(output), merr)
 		}
 	} else {
 		outDirRaw := expandUserPath(ro.outDir)
@@ -868,30 +1038,36 @@ func runPipeline(ro *runOptions) error {
 		}
 		output, err = buildDefaultOutput(stemSource, stemIsLocal, outDir, start, end)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	fmt.Printf("Вырезаю интервал %s – %s (%.2f с) → %s\n", formatHMS(start), formatHMS(end), clipDuration, output)
+	rep.Info("Вырезаю интервал %s – %s (%.2f с) → %s", formatHMS(start), formatHMS(end), clipDuration, output)
 	cfg := encodeConfig{fast: ro.fast, crf: crf, preset: preset, audioBitrate: audioBitrate, maxHeight: maxHeight}
-	if err := trimMedia(ffmpegPath, source, isRemote, output, start, clipDuration, info.height, cfg); err != nil {
-		return err
+	if err := trimMedia(ctx, ffmpegPath, source, isRemote, output, start, clipDuration, info.height, cfg, rep); err != nil {
+		return nil, err
 	}
 
+	rep.Stage("Проверка результата...")
+	rep.Progress(-1)
+	res := &runResult{Output: output}
 	durSuffix := ""
 	if result, perr := probeMedia(ffprobePath, output); perr == nil && result.hasDuration {
+		res.Duration = result.duration
+		res.HasDuration = true
 		durSuffix = ", " + formatHMS(result.duration)
 	}
 	sizeSuffix := ""
 	if st, serr := os.Stat(output); serr == nil {
+		res.Size = st.Size()
 		sizeSuffix = humanSize(st.Size())
 	}
 	if sizeSuffix != "" {
-		fmt.Printf("Готово: %s (%s%s)\n", output, sizeSuffix, durSuffix)
+		rep.Info("Готово: %s (%s%s)", output, sizeSuffix, durSuffix)
 	} else {
-		fmt.Printf("Готово: %s%s\n", output, durSuffix)
+		rep.Info("Готово: %s%s", output, durSuffix)
 	}
-	return nil
+	return res, nil
 }
 
 // ---------- командная строка ----------
@@ -1319,7 +1495,7 @@ func realMain() int {
 		if err != nil {
 			printErr(err)
 			code = 1
-		} else if err := runPipeline(ro); err != nil {
+		} else if _, err := runPipeline(context.Background(), ro, cliReporter{}); err != nil {
 			printErr(err)
 			code = 1
 		}
@@ -1382,13 +1558,9 @@ func realMain() int {
 		ro.outputPath = cli.positional[3]
 	}
 
-	if err := runPipeline(ro); err != nil {
+	if _, err := runPipeline(context.Background(), ro, cliReporter{}); err != nil {
 		printErr(err)
 		return 1
 	}
 	return 0
-}
-
-func main() {
-	os.Exit(realMain())
 }

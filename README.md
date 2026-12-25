@@ -1,7 +1,7 @@
 # Cut Video
 
 **Cut Video** — кроссплатформенная утилита для скачивания, обрезки и сжатия видео в MP4.  
-Одна команда `video-cut` (Linux) или `video-cut.exe` (Windows): вы задаёте ссылку и интервал — получаете готовый компактный файл.
+На Linux — команда `video-cut`, на Windows — графическое приложение `cut-video.exe` и консольная версия `video-cut.exe`. Вы задаёте ссылку и интервал — получаете готовый компактный файл.
 
 [Возможности](#возможности) · [Быстрый старт](#быстрый-старт) · [Linux](#установка-на-linux) · [Windows](#установка-на-windows) · [Использование](#использование) · [Профили сжатия](#профили-сжатия) · [Опции](#опции) · [Разработка](#разработка) · [Лицензия](#лицензия)
 
@@ -14,17 +14,21 @@
 - **Гибкие профили.** `compact` (по умолчанию), `standard` (полное качество), `auto`, а также ручные `--max-height`, `--crf`, `--preset`, `--audio-bitrate`.
 - **Быстрый режим.** `--fast` — обрезка без перекодирования (stream copy).
 - **Закрытые ресурсы.** Поддержка cookies из браузера или файла `cookies.txt`.
-- **Windows без установки.** Портативный архив с `video-cut.exe`, `ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe`: не нужны Python, .NET или права администратора. При двойном клике открывается пошаговый мастер.
+- **Windows: графический интерфейс и консоль.** Портативный архив с `cut-video.exe` (GUI: поля ввода, выбор файла и папки, профиль сжатия, прогресс-бар, журнал, отмена, кнопка «Открыть папку»), `video-cut.exe` (консоль), `ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe`. Python, .NET и права администратора не нужны.
 
 ## Быстрый старт
 
 Linux:
 
 ```bash
+# скачать, обрезать и сжать до 480p
 video-cut "https://example.com/record" 01:26:40 01:39:30 ~/Videos/clip.mp4
 ```
 
-Windows (cmd):
+Windows:
+
+- **Графический интерфейс:** двойной клик по `cut-video.exe`, вставить ссылку, указать начало/конец, нажать «Обрезать и сжать».
+- **Командная строка (cmd):**
 
 ```cmd
 video-cut.exe "https://example.com/record" 01:26:40 01:39:30 "%USERPROFILE%\Videos\clip.mp4"
@@ -78,7 +82,7 @@ chmod +x ~/.local/bin/video-cut
 
 ```bash
 video-cut --version
-# video-cut 1.3
+# video-cut 1.4
 ```
 
 ## Установка на Windows
@@ -93,25 +97,35 @@ Python, .NET и `ffmpeg` отдельно устанавливать **не ну
 
 ### Установка
 
-1. Скачайте архив: [**video-cut-windows-x64.zip**](https://github.com/Badlaus/cut-video/releases/download/v1.3/video-cut-windows-x64.zip) (~103 МБ). Все релизы — на странице [Releases](https://github.com/Badlaus/cut-video/releases).
+1. Скачайте архив: [**video-cut-windows-x64.zip**](https://github.com/Badlaus/cut-video/releases/download/v1.4/video-cut-windows-x64.zip) (~103 МБ). Все релизы — на странице [Releases](https://github.com/Badlaus/cut-video/releases).
 2. Распакуйте архив **целиком** в отдельную папку, например `C:\video-cut`. Все файлы должны лежать рядом:
 
    | Файл | Назначение |
    | --- | --- |
-   | `video-cut.exe` | сама программа |
+   | `cut-video.exe` | графическая версия (окно с полями и прогрессом) |
+   | `video-cut.exe` | консольная версия для командной строки |
    | `ffmpeg.exe` | кодирование и обрезка видео |
    | `ffprobe.exe` | определение длительности и параметров |
    | `yt-dlp.exe` | скачивание записей по ссылкам |
    | `README.txt` | инструкция для пользователей |
    | `LICENSES\` | лицензии входящих компонентов |
 
-3. Запустите `video-cut.exe` — установка не требуется.
+3. Запустите `cut-video.exe` (графический интерфейс) — установка не требуется.
 
 > **SmartScreen.** При первом запуске Windows может показать окно «Система Windows защитила ваш компьютер», так как файл не подписан цифровым сертификатом. Нажмите **«Подробнее» → «Выполнить в любом случае»**.
 
-Не запускайте `video-cut.exe` прямо изнутри zip-архива — сначала распакуйте его.
+Не запускайте программы прямо изнутри zip-архива — сначала распакуйте его.
 
-### Проверка
+### Графический интерфейс `cut-video.exe`
+
+1. В поле **«Ссылка или файл»** вставьте ссылку на запись или нажмите **«Выбрать файл...»**. Видеофайл можно перетащить мышкой прямо в окно программы.
+2. Укажите **«Начало»** и **«Конец»** (например, `01:26:40` и `01:39:30`; конец не включается).
+3. Выберите **«Сжатие»**: `480p` (по умолчанию), `720p` или исходное качество.
+4. Поле **«Сохранить в»** можно оставить пустым — файл сохранится в папку «Видео» (`C:\Users\<Имя>\Videos`). Или нажмите **«Куда сохранить...»** и выберите папку и имя.
+5. Нажмите **«Обрезать и сжать»**. В окне видны этап, прогресс-бар и журнал; **«Отмена»** прерывает обработку.
+6. После завершения появится сообщение с путём и размером файла, а кнопка **«Открыть папку»** откроет папку с результатом.
+
+### Консольная версия `video-cut.exe`
 
 В командной строке в папке программы:
 
@@ -119,10 +133,7 @@ Python, .NET и `ffmpeg` отдельно устанавливать **не ну
 video-cut.exe --version
 ```
 
-### Использование без командной строки
-
-- **Двойной клик по `video-cut.exe`** — пошаговый мастер: вставьте ссылку или путь к файлу, укажите начало и конец фрагмента, нажмите Enter, чтобы принять путь сохранения. По умолчанию файл предлагается сохранить в папку «Видео» (`C:\Users\<Имя>\Videos`). Окно не закрывается сразу после завершения.
-- **Перетащите видеофайл** мышкой на `video-cut.exe` — мастер сразу спросит начало, конец и куда сохранить.
+Все команды и опции из раздела [Использование](#использование) относятся к `video-cut.exe`.
 
 ## Использование
 
@@ -251,7 +262,12 @@ video-cut "URL" 01:26:40 01:39:30 clip_std720.mp4 --profile standard --max-heigh
 
 ```text
 linux/video-cut           Python-версия для Linux (стандартная библиотека + ffmpeg/ffprobe/yt-dlp)
-windows/src/              Go-исходники video-cut.exe
+windows/src/main.go       ядро Go: скачивание, анализ, обрезка, профили, CLI
+windows/src/main_cli.go   точка входа консольной версии video-cut.exe
+windows/src/gui_windows.go точка входа и GUI cut-video.exe (Walk, только Windows)
+windows/src/main_test.go  тесты ядра (разбор времени, прогресс, захват вывода)
+windows/icon.ico          иконка приложения
+windows/cut-video.manifest манифест Common Controls + DPI
 windows/README.txt        инструкция, которая кладётся в Windows-архив
 README.md                 этот файл
 LICENSE                   лицензия MIT
@@ -263,16 +279,26 @@ LICENSE                   лицензия MIT
 
 ### Сборка Windows-версии
 
-`video-cut.exe` написан на Go (без cgo) и кросс-компилируется с Linux:
+Ядро и обе версии написаны на Go (без cgo) и кросс-компилируются с Linux. Консольная версия собирается с тегом `cli`, графическая — по умолчанию с подсистемой `windowsgui`:
 
 ```bash
 cd windows/src
 gofmt -w *.go
 go vet ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o video-cut.exe .
+GOOS=windows GOARCH=amd64 go vet ./...
+# тесты ядра (на Linux или Windows)
+go test ./...
+# графическая версия cut-video.exe
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
+  -ldflags "-s -w -H=windowsgui" -o cut-video.exe .
+# консольная версия video-cut.exe
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags cli -trimpath \
+  -ldflags "-s -w" -o video-cut.exe .
 ```
 
-Для работы `video-cut.exe` рядом должны лежать `ffmpeg.exe`, `ffprobe.exe` и `yt-dlp.exe` (программа ищет их в своей папке, затем в `PATH`). Для сборки релизного архива используются:
+GUI использует [lxn/walk](https://github.com/lxn/walk) (нативные Win32-контролы). Иконка и манифест (Common Controls v6, DPI awareness) подключаются через `rsrc_windows_amd64.syso`, который лежит в `windows/src/` (исходники — `windows/icon.ico` и `windows/cut-video.manifest`).
+
+Для работы рядом должны лежать `ffmpeg.exe`, `ffprobe.exe` и `yt-dlp.exe` (программа ищет их в своей папке, затем в `PATH`). Для сборки релизного архива используются:
 
 - Go 1.27+;
 - FFmpeg 9.1 essentials build с [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) (`ffmpeg.exe`, `ffprobe.exe`);
@@ -287,4 +313,5 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o v
 В Windows-архив входят сторонние компоненты со своими лицензиями (файлы лежат в `LICENSES/`):
 
 - **FFmpeg** — GPL v3 (сборка essentials с gyan.dev);
-- **yt-dlp** — Unlicense (общественное достояние).
+- **yt-dlp** — Unlicense (общественное достояние);
+- **Walk / win / x/sys / govaluate** — BSD/MIT-лицензии (используются в GUI `cut-video.exe`).
